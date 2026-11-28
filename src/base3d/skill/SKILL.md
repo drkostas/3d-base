@@ -365,7 +365,10 @@ fixed each.
   (there is no `slice_plane`), and capping needs shapely and mapbox-earcut. A cut outline is
   `mesh.section(plane_origin=, plane_normal=)`, then `.to_planar()` for 2D polygons.
 - `mesh.contains(points)` and `mesh.ray.intersects_location(origins, directions)` take memory in
-  proportion to the points. Send them in batches of about two thousand, as `wall_thickness` does.
+  proportion to the points times the faces when trimesh has no embree engine (67,884 points against
+  a 6,366-face hull took more than 12 GB in one call). For which points are inside, call
+  `base3d.mesh.inside(mesh, points)`, which is exact and batched. For rays, send batches of about
+  two thousand, as `wall_thickness` does.
 - `mesh.split()` on a mesh with holes calls `fill_holes`, which needs networkx. Count pieces from
   `face_adjacency` instead (`mesh.sound` and `as_written` do).
 - `trimesh.boolean` with the manifold engine casts both ways to 32-bit floats. See the section on

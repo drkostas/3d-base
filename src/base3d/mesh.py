@@ -74,6 +74,52 @@ def _seeded_sample(mesh, n, rng):
     return tri[:, 0] + r[:, :1] * (tri[:, 1] - tri[:, 0]) + r[:, 1:] * (tri[:, 2] - tri[:, 0])
 
 
+# How many point-by-face (or point-by-ray) entries one batch may hold. 2,000,000 float64 entries are
+# 16 MB, so a batch stays small whatever the mesh, and the answer does not depend on it.
+INSIDE_BATCH = 2_000_000
+
+
+def inside_path(mesh: trimesh.Trimesh) -> str:
+    """Which exact test `inside` uses for this mesh: "planes" for a convex mesh, "rays" otherwise."""
+    return "planes" if mesh.is_convex else "rays"
+
+
+def inside(mesh: trimesh.Trimesh, points, batch: int = INSIDE_BATCH) -> np.ndarray:
+    """Which points lie inside a closed mesh, with memory that stays bounded however many there are.
+
+    `Trimesh.contains` answers the same question, but without the optional embree engine its ray
+    test holds every ray against every candidate triangle at once, so its memory grows with the
+    number of points times the number of faces. 67,884 points against a 6,366-face convex hull took
+    more than 12 GB that way. This function gives the same answer in batches. It is exact and never
+    samples, so every point given is tested. `inside_path(mesh)` says which of its two paths it takes.
+
+    - "planes", for a convex mesh (`mesh.is_convex`). A point is inside a convex solid when it lies on
+      the inner side of every face plane, so each point is tested against every face plane, a batch
+      of points at a time. No rays are cast, so the answer does not depend on the ray engine.
+    - "rays", for any other mesh. `mesh.contains` is called on a batch of points at a time. Each
+      point's answer depends only on that point, so the batches give exactly the answer one call
+      would.
+
+    A point exactly on the surface may be reported either way, as with `Trimesh.contains`.
+    """
+    pts = np.asarray(points, dtype=float).reshape(-1, 3)
+    out = np.zeros(len(pts), dtype=bool)
+    if not len(pts):
+        return out
+    faces = max(1, len(mesh.faces))
+    step = max(1, int(batch) // faces)
+    if inside_path(mesh) == "planes":
+        normals = np.asarray(mesh.face_normals, float)
+        offsets = np.einsum("ij,ij->i", normals, np.asarray(mesh.triangles, float)[:, 0])
+        for i in range(0, len(pts), step):
+            chunk = pts[i:i + step]
+            out[i:i + step] = (chunk @ normals.T < offsets).all(axis=1)
+    else:
+        for i in range(0, len(pts), step):
+            out[i:i + step] = mesh.contains(pts[i:i + step])
+    return out
+
+
 def report(path) -> dict:
     """A short health report for a mesh file."""
     m, bodies = load_clean(path)
