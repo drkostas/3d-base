@@ -67,6 +67,8 @@ assert not voids(bodies)
 
 `surface_points(mesh, n)` samples points on the surface with a fixed seed, so a step that places things from those points gives the same answer on every run.
 
+`inside(mesh, points)` says which points lie inside a closed mesh, with the same answer as `mesh.contains(points)` and memory that stays small however many points there are. A convex mesh is tested against its face planes, any other mesh through `contains` a batch at a time, and `inside_path(mesh)` says which.
+
 ## Claude Code skill
 
 ```bash

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.0
+
+- `mesh.inside(mesh, points)` says which points lie inside a closed mesh, with the same answer as `Trimesh.contains` and bounded memory. Without the optional embree engine, `contains` holds every ray against every candidate triangle at once, so its memory grows with the points times the faces, and 67,884 points against a 6,366-face convex hull took more than 12 GB in one call. `inside` tests a convex mesh against its face planes (a point is inside when it is on the inner side of every plane), and calls `contains` on a batch of points at a time for any other mesh. Both paths are exact and test every point. `mesh.inside_path(mesh)` says which path a mesh takes, and `batch` sets how many point-by-face entries one batch holds (2,000,000 by default, 16 MB). The same 67,884 points against a hull of 6,400 faces now take under 300 MB.
+
 ## 0.6.1
 
 - **`base3d.__version__` can no longer fall behind the release.** It was written by hand beside the version in pyproject.toml, and the two had drifted apart before (it said 0.2.0 until 0.5.0). `__version__` now reads the version from the installed package's metadata with `importlib.metadata`, so pyproject.toml is the only place the version is written. A source tree that was never installed reads `0+unknown`. An editable install keeps the version it had when it was installed, so run `pip install -e .` again after changing the version. A new test checks that `__version__` matches pyproject.toml.

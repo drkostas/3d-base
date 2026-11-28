@@ -311,3 +311,59 @@ def test_remanifold_keeps_a_hole_wider_than_the_pitch():
     frame = _block_with_hole(12.0, 3.0)                     # a 3 mm hole, far wider than the pitch
     kept = remanifold(frame, pitch=0.6, close=1, smooth=0)
     assert kept.is_watertight and kept.euler_number == 0    # the real hole is still a hole
+
+
+def _peak_bytes():
+    """The process's peak memory in bytes, or None where it cannot be read."""
+    try:
+        import resource
+    except ImportError:
+        return None
+    import sys
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak if sys.platform == "darwin" else peak * 1024
+
+
+def test_inside_matches_contains_on_a_convex_and_a_non_convex_mesh():
+    rng = np.random.default_rng(3)
+    pts = rng.uniform(-1.6, 1.6, (5000, 3))
+    ball = trimesh.creation.icosphere(subdivisions=3)
+    assert M.inside_path(ball) == "planes"
+    assert (M.inside(ball, pts) == ball.contains(pts)).all()
+    ring = trimesh.creation.torus(major_radius=1.0, minor_radius=0.4)
+    assert M.inside_path(ring) == "rays"
+    assert (M.inside(ring, pts) == ring.contains(pts)).all()
+
+
+def test_inside_gives_the_same_answer_whatever_the_batch():
+    rng = np.random.default_rng(4)
+    pts = rng.uniform(-1.2, 1.2, (3001, 3))
+    for m in (trimesh.creation.icosphere(subdivisions=2), trimesh.creation.torus(1.0, 0.4)):
+        whole = M.inside(m, pts, batch=10 ** 9)
+        for batch in (1, 997, len(m.faces) * 7 + 3):
+            assert (M.inside(m, pts, batch=batch) == whole).all()
+
+
+def test_inside_takes_no_points_and_one_point():
+    ball = trimesh.creation.icosphere(subdivisions=2)
+    assert M.inside(ball, np.zeros((0, 3))).shape == (0,)
+    assert M.inside(ball, [0.0, 0.0, 0.0]).tolist() == [True]
+    assert M.inside(ball, [[2.0, 0.0, 0.0]]).tolist() == [False]
+
+
+def test_inside_stays_small_for_many_points_against_many_faces():
+    # 67,884 points against a convex hull of about 6,400 faces, the size that took more than 12 GB
+    # through Trimesh.contains without embree. The planes path holds one batch at a time.
+    rng = np.random.default_rng(5)
+    on = rng.normal(size=(3200, 3))
+    hull = trimesh.convex.convex_hull(on / np.linalg.norm(on, axis=1)[:, None] * [30.0, 20.0, 10.0])
+    assert len(hull.faces) > 6000
+    pts = rng.uniform(-40, 40, (67884, 3))
+    before = _peak_bytes()
+    got = M.inside(hull, pts)
+    after = _peak_bytes()
+    assert got.any() and not got.all()
+    probe = pts[::50]
+    assert (got[::50] == hull.contains(probe)).all()
+    if before is not None:
+        assert after - before < 300e6
