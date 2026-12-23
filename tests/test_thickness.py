@@ -152,3 +152,45 @@ def test_a_tied_group_reads_the_width_of_the_bar_it_is_short_of(monkeypatch):
     spots = T.print_thin_spots(trimesh.creation.box(), n=8)
     assert len(spots) == 1 and spots[0]["short_of"] == "lines"
     assert abs(spots[0]["typical_width_mm"] - 0.5) < 0.01
+
+
+def test_a_thin_wall_on_a_large_part_is_one_place():
+    from base3d.mesh import sound
+    base = trimesh.creation.box(extents=(300, 300, 10))
+    for thick, found in ((0.5, True), (2.0, False)):
+        wall = trimesh.creation.box(extents=(40, thick, 25))
+        wall.apply_translation((0, 0, 17.4))
+        part = trimesh.util.concatenate([base, wall])
+        places = [T.thin_spots(part, 0.8, seed=s) for s in range(5)]
+        assert all((max((p["size_mm"] for p in at), default=0) > 20) is found for at in places)
+        assert any(f.startswith("a wall 0.5") for f in sound(part)["faults"]) is found
+
+
+def test_the_size_of_a_place_does_not_depend_on_its_heading():
+    size = []
+    for deg in (0, 45):
+        block = trimesh.creation.box(extents=(20, 20, 10))
+        fin = trimesh.creation.box(extents=(3.8, 0.4, 0.9))
+        fin.apply_translation((0, 0, 5.45))
+        part = trimesh.util.concatenate([block, fin])
+        part.apply_transform(trimesh.transformations.rotation_matrix(np.radians(deg), (0, 0, 1)))
+        size.append(max(T.thin_spots(part, 0.8, n=20000), key=lambda s: s["points"])["size_mm"])
+    assert abs(size[0] - size[1]) < 0.02 and 3.6 < size[0] < 4.0
+
+
+def test_the_widest_pair_of_many_points_is_found():
+    p = np.random.default_rng(0).normal(size=(3000, 3)) * (4, 1, 1)
+    true = max(float(np.linalg.norm(p - q, axis=1).max()) for q in p)
+    assert abs(T._widest(p) - true) < 0.01 * true
+
+
+def test_a_wall_drawn_at_the_bar_is_not_under_it():
+    from base3d import Nozzle
+    noz = Nozzle(0.6, 0.3)
+    for deg in (0, 30):
+        for wall, thin in ((noz.wall, False), (noz.wall - 0.01, True)):
+            m = trimesh.creation.box(extents=(wall, 20, 20))
+            m.apply_transform(trimesh.transformations.rotation_matrix(np.radians(deg), (0, 0, 1)))
+            m.apply_translation((12.3, 45.6, 7.8))
+            assert bool(T.print_thin_spots(m, nozzle=noz)) is thin
+            assert bool(T.thin_spots(m, noz.wall)) is thin

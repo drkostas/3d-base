@@ -81,7 +81,7 @@ I wrote this package so an assistant could judge models from pictures, and the s
 
 On the CPU it is plain numpy with a loop over triangles. A part with 225,721 faces renders at 700 by 500 in 6 to 9 seconds on an M1 Max, and a part with 40,960 faces in about 1.5 seconds.
 
-With `pip install '3d-base[gpu]'` the triangles are filled on the GPU through moderngl whenever an OpenGL context opens, with the same picture. A mesh of 499,680 faces at 900 by 1000 takes 0.19 seconds there against 17.7 seconds on the CPU. Without a context (a CI runner, for one) it draws on the CPU as before. `BASE3D_RENDER=cpu` or `gpu` forces one path, and `cpu` gives exactly the pixels of earlier releases.
+With `pip install '3d-base[gpu]'` the triangles are filled on the GPU through moderngl whenever an OpenGL context opens, with the same picture. A mesh of 499,680 faces at 900 by 1000 takes 0.19 seconds there against 17.7 seconds on the CPU. Without a context (a CI runner, for one) it draws on the CPU as before. `BASE3D_RENDER=cpu` or `gpu` forces one path.
 
 ## Development
 

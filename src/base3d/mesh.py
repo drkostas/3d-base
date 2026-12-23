@@ -21,17 +21,32 @@ SAMPLE_SEED = 11
 
 
 def clean(mesh: trimesh.Trimesh, sliver_area: float = SLIVER_AREA) -> trimesh.Trimesh:
-    """Drop zero-area faces and merge the vertices they leave behind. Changes the mesh in place."""
-    areas = mesh.area_faces
-    if (areas <= sliver_area).any():
-        mesh.update_faces(areas > sliver_area)
-        mesh.remove_unreferenced_vertices()
-        mesh.merge_vertices()
+    """Drop zero-area faces and merge the vertices they leave behind. Changes the mesh in place.
+
+    A face that names one vertex twice is never part of the surface and goes first. A zero-area face
+    with three different vertices in a line can be what closes the mesh, where one side of an edge
+    has a vertex in its middle and the other has not, so it stays when the mesh is closed with it.
+    """
+    def drop(which):
+        if which.any():
+            mesh.update_faces(~which)
+            mesh.remove_unreferenced_vertices()
+            mesh.merge_vertices()
+
+    if (mesh.area_faces <= sliver_area).any():
+        t = np.asarray(mesh.faces)
+        drop((t[:, 0] == t[:, 1]) | (t[:, 1] == t[:, 2]) | (t[:, 0] == t[:, 2]))
+        if not mesh.is_watertight:
+            drop(mesh.area_faces <= sliver_area)
     return mesh
 
 
 def load_clean(path):
     """Load a mesh file, drop tessellation slivers, and return (mesh, bodies).
+
+    A file that stores a normal with each vertex (a GLB with sharp edges) has every vertex on an edge
+    once per normal, and reads as separate faces. When a mesh is open as it was read, its vertices
+    are joined by position alone.
 
     `bodies` is the list of connected pieces. After cleaning, more than one means more than one
     real piece.
@@ -40,13 +55,24 @@ def load_clean(path):
     if isinstance(m, trimesh.Scene):  # a GLB or OBJ with several parts
         m = m.to_geometry() if hasattr(m, "to_geometry") else m.dump(concatenate=True)
     clean(m)
+    if not m.is_watertight:
+        m.merge_vertices(merge_norm=True, merge_tex=True)
+        clean(m)
     bodies = m.split(only_watertight=False)
     return m, bodies
 
 
 def voids(bodies):
-    """Pieces with negative volume, which are closed cavities inside another piece."""
-    return [b for b in bodies if b.volume < 0]
+    """Closed pieces with negative volume that lie inside another piece, which are sealed cavities.
+
+    The volume of an open piece depends on where it lies, so its sign says nothing. A closed piece of
+    negative volume with nothing round it is a solid written inside out, not a cavity.
+    """
+    def within(b, o):
+        return bool((o.bounds[0] <= b.bounds[0]).all() and (b.bounds[1] <= o.bounds[1]).all())
+
+    return [b for b in bodies if b.is_watertight and b.volume < 0
+            and any(o is not b and within(b, o) for o in bodies)]
 
 
 def surface_points(mesh, n=4000, seed=SAMPLE_SEED):
@@ -81,7 +107,15 @@ INSIDE_BATCH = 2_000_000
 
 def inside_path(mesh: trimesh.Trimesh) -> str:
     """Which exact test `inside` uses for this mesh: "planes" for a convex mesh, "rays" otherwise."""
-    return "planes" if mesh.is_convex else "rays"
+    if not mesh.is_convex:
+        return "rays"
+    # `is_convex` compares each face with its neighbours only, within a tolerance, so a hollow drawn
+    # finely enough passes it. A convex solid also fills its own hull.
+    try:
+        hull = float(mesh.convex_hull.volume)
+    except Exception:  # noqa: BLE001  (a flat mesh has no hull)
+        return "rays"
+    return "planes" if hull - float(mesh.volume) <= 1e-6 * hull else "rays"
 
 
 def inside(mesh: trimesh.Trimesh, points, batch: int = INSIDE_BATCH) -> np.ndarray:
@@ -93,7 +127,7 @@ def inside(mesh: trimesh.Trimesh, points, batch: int = INSIDE_BATCH) -> np.ndarr
     more than 12 GB that way. This function gives the same answer in batches. It is exact and never
     samples, so every point given is tested. `inside_path(mesh)` says which of its two paths it takes.
 
-    - "planes", for a convex mesh (`mesh.is_convex`). A point is inside a convex solid when it lies on
+    - "planes", for a convex mesh (one that fills its own convex hull). A point is inside a convex solid when it lies on
       the inner side of every face plane, so each point is tested against every face plane, a batch
       of points at a time. No rays are cast, so the answer does not depend on the ray engine.
     - "rays", for any other mesh. `mesh.contains` is called on a batch of points at a time. Each
@@ -110,7 +144,9 @@ def inside(mesh: trimesh.Trimesh, points, batch: int = INSIDE_BATCH) -> np.ndarr
     step = max(1, int(batch) // faces)
     if inside_path(mesh) == "planes":
         normals = np.asarray(mesh.face_normals, float)
-        offsets = np.einsum("ij,ij->i", normals, np.asarray(mesh.triangles, float)[:, 0])
+        real = np.linalg.norm(normals, axis=1) > 0.5            # a zero-area face has no plane
+        normals = normals[real]
+        offsets = np.einsum("ij,ij->i", normals, np.asarray(mesh.triangles, float)[real, 0])
         for i in range(0, len(pts), step):
             chunk = pts[i:i + step]
             out[i:i + step] = (chunk @ normals.T < offsets).all(axis=1)
@@ -128,9 +164,18 @@ def report(path) -> dict:
         "bodies": len(bodies),
         "voids": len(voids(bodies)),
         "watertight": bool(m.is_watertight),
+        "inside_out": bool(m.is_watertight and m.volume < 0),
         "volume": float(m.volume) if m.is_watertight else None,
         "extents": [float(x) for x in m.extents],
     }
+
+
+def _own_volume(piece):
+    """The signed volume of a piece, taken about the middle of its own box. For a closed piece it is
+    its volume, and for an open one it does not depend on where the piece lies."""
+    t = np.asarray(piece.triangles, float)
+    t = t - (t.min(axis=(0, 1)) + t.max(axis=(0, 1))) / 2.0
+    return float(np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])).sum() / 6.0)
 
 
 def _pieces(mesh, inverse=None, count=None):
@@ -150,15 +195,66 @@ def _pieces(mesh, inverse=None, count=None):
     adj = coo_matrix((np.ones(int(same.sum())), (fac[:-1][same], fac[1:][same])), shape=(n, n))
     k, label = connected_components(adj, directed=False)
     pieces = [trimesh.Trimesh(mesh.vertices, mesh.faces[label == i], process=False) for i in range(k)]
-    pieces.sort(key=lambda q: -abs(float(q.volume)))
+    pieces.sort(key=lambda q: -abs(_own_volume(q)))
     return pieces
+
+
+def _boxes_meet(a, b, gap=0.0):
+    """Whether two boxes (2, 3), or each of many (n, 2, 3) and one, reach each other."""
+    return ((a[..., 0, :] <= b[..., 1, :] + gap) & (b[..., 0, :] <= a[..., 1, :] + gap)).all(axis=-1)
+
+
+def _cross(a, b, end=1e-3, batch=2000):
+    """Whether the surfaces of `a` and `b` pass through each other: an edge of one meets a face of the
+    other, more than `end` from both of the edge's ends, so faces that only touch do not count."""
+    for p, q in ((a, b), (b, a)):
+        ends = np.asarray(p.vertices, float)[np.asarray(p.edges_unique)]
+        lo, hi = ends.min(axis=1), ends.max(axis=1)
+        ends = ends[_boxes_meet(np.stack([lo, hi], axis=1), np.asarray(q.bounds))]
+        along = ends[:, 1] - ends[:, 0]
+        length = np.linalg.norm(along, axis=1)
+        ends, along, length = (x[length > 2 * end] for x in (ends, along, length))
+        for i in range(0, len(ends), batch):
+            o, d, n = ends[i:i + batch, 0], along[i:i + batch], length[i:i + batch]
+            loc, ray, _tri = q.ray.intersects_location(o, d / n[:, None], multiple_hits=True)
+            if len(ray):
+                far = np.linalg.norm(loc - o[ray], axis=1)
+                if ((far > end) & (far < n[ray] - end)).any():
+                    return True
+    return False
+
+
+def _attached(pieces):
+    """Which of `pieces` (closed, the largest first) are one solid with the first: those whose surface
+    passes through it or that lie in its material, and those joined to it through another piece."""
+    joined = np.zeros(len(pieces), bool)
+    joined[0] = True
+    way = np.sign(pieces[0].volume)               # -1 for a mesh written inside out
+    grew = True
+    while grew and not joined.all():
+        grew = False
+        for k in np.flatnonzero(~joined):
+            q = pieces[k]
+            near = [pieces[j] for j in np.flatnonzero(joined) if _boxes_meet(np.asarray(q.bounds), np.asarray(pieces[j].bounds))]
+            if not near:
+                continue
+            # a piece that crosses nothing is wholly inside or wholly outside, so a few of its own
+            # points say which. A cavity's skin takes away what the solid round it adds, so what lies
+            # loose in the cavity is in no material.
+            some = np.asarray(q.triangles_center, float)
+            some = some[np.linspace(0, len(some) - 1, min(len(some), 9)).astype(int)]
+            depth = sum(np.sign(p.volume) * way * p.contains(some) for p in near)
+            if (depth > 0).mean() > 0.5 or any(_cross(q, p) for p in near):
+                joined[k] = grew = True
+    return joined
 
 
 def sound(mesh: trimesh.Trimesh, bar_mm: float = 0.8, n: int = 4000, size_mm: float = 3.0,
           loose_mm3: float = 0.5) -> dict:
     """One call for whether a part is sound to print, and every reason it is not.
 
-    `faults` lists, in plain words, each of: not closed; more than one piece of real volume; a
+    `faults` lists, in plain words, each of: not closed; written inside out (its faces look into the
+    material); more than one piece of real volume; a
     sealed void (a closed piece of negative volume inside); the file reading back with a hole or a
     loose piece (`as_written`); and a wall thinner than `bar_mm` over more than `size_mm`, by its
     middle reading (`thickness.thin_spots`). An empty list is sound. The other keys carry the
@@ -167,12 +263,15 @@ def sound(mesh: trimesh.Trimesh, bar_mm: float = 0.8, n: int = 4000, size_mm: fl
     from .thickness import thin_spots
     faults = []
     pieces = _pieces(mesh)
-    vols = [float(q.volume) for q in pieces]
-    bodies = sum(1 for v in vols if v > loose_mm3)
-    voids = sum(1 for v in vols if v < -loose_mm3)
+    vols = [_own_volume(q) for q in pieces]
     closed = bool(mesh.is_watertight)
     if not closed:
         faults.append("not closed")
+    elif vols and vols[0] < 0:
+        faults.append("inside out")
+        vols = [-v for v in vols]
+    bodies = sum(1 for v in vols if v > loose_mm3)
+    voids = sum(1 for q, v in zip(pieces, vols) if v < -loose_mm3 and q.is_watertight)
     if bodies > 1:
         faults.append(f"{bodies} pieces of real volume")
     if voids:
@@ -202,9 +301,11 @@ def as_written(mesh: trimesh.Trimesh, file_type: str = "stl", loose_mm3: float =
     Returns `bodies` (the pieces joined face to face; two closed sheets that only touch along an
     edge are two pieces), `holes` (edges with an odd number of faces, where a slicer has to guess),
     `touches` (edges with four faces, two closed sheets touching, which still slice as they are),
-    `loose_mm3` (the volume of every piece outside the largest one; a piece whose centre is inside
-    it overlaps it, and a slicer prints overlapping shells as one solid) and `ok`, which is no hole
-    and nothing loose beyond `loose_mm3`: a boolean's slivers pass, a real second piece does not.
+    `loose_mm3` (the volume of every piece that is not one solid with the largest) and `ok`, which is
+    no hole and nothing loose beyond `loose_mm3`: a boolean's slivers pass, a real second piece does
+    not. A slicer prints overlapping shells as one solid, so a piece that passes through the largest,
+    or lies in its material, is not loose. A ring free round a rod is loose, although its middle is
+    in the rod, and so is a ball in a sealed box.
     """
     import io
     buf = io.BytesIO()
@@ -218,18 +319,11 @@ def as_written(mesh: trimesh.Trimesh, file_type: str = "stl", loose_mm3: float =
     touches = int(((count > 2) & (count % 2 == 0)).sum())
     pieces = _pieces(back, inverse, count)
     bodies = len(pieces)
-    loose = 0.0
-    for q in pieces[1:]:
-        # a closed piece whose centre lies inside the largest piece overlaps it, and a slicer
-        # prints overlapping shells as one solid; a piece outside the largest one is loose
-        inside = False
-        if holes == 0:
-            try:
-                inside = bool(pieces[0].contains([np.asarray(q.centroid, float)])[0])
-            except Exception:
-                inside = False
-        if not inside:
-            loose += abs(float(q.volume))
+    if holes == 0 and len(pieces) > 1:
+        joined = _attached(pieces)
+    else:
+        joined = np.arange(len(pieces)) == 0
+    loose = sum(abs(_own_volume(q)) for q, on in zip(pieces, joined) if not on)
     return {"ok": holes == 0 and loose <= loose_mm3, "bodies": int(bodies), "holes": holes,
             "touches": touches, "loose_mm3": float(loose)}
 
@@ -339,7 +433,7 @@ def remanifold(mesh: trimesh.Trimesh, pitch: float = 0.3, close: int = 1, smooth
     from scipy import ndimage as _nd
     if decimate_to and len(mesh.faces) > decimate_to:
         try:
-            mesh = mesh.simplify_quadric_decimation(percent=float(decimate_to) / len(mesh.faces))
+            mesh = mesh.simplify_quadric_decimation(face_count=int(decimate_to))
         except Exception:
             pass
     vg = mesh.voxelized(float(pitch)).fill()

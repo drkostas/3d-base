@@ -56,10 +56,12 @@ def main(argv=None) -> int:
         shutil.copyfile(Path(__file__).parent / "skill" / "SKILL.md", dest / "SKILL.md")
         print(f"installed {dest / 'SKILL.md'}")
         return 0
+    if not Path(a.mesh).is_file():
+        p.error(f"no file at {a.mesh}")
     if a.cmd == "check":
         rep = report(a.mesh)
         print(json.dumps(rep, indent=1))
-        return 1 if rep["voids"] else 0
+        return 1 if rep["voids"] or rep["inside_out"] else 0
     if a.cmd == "sections":
         from .show import sections
         m, _ = load_clean(a.mesh)
@@ -85,12 +87,21 @@ def main(argv=None) -> int:
         print(json.dumps({"thinnest_mm": min(finite) if finite else None, "bar_mm": a.bar,
                           "thin_spots": spots}, indent=1))
         return 1 if spots else 0
+    if a.view != "sheet" and a.view not in VIEWS:
+        p.error(f"no view called {a.view!r}: one of {', '.join(VIEWS)}, or 'sheet'")
+    try:
+        w, h = (int(x) for x in a.size.lower().split("x"))
+        if w < 2 or h < 2:
+            raise ValueError
+    except ValueError:
+        p.error(f"--size is WIDTHxHEIGHT in pixels, for example 1400x1000, not {a.size!r}")
     m, _ = load_clean(a.mesh)
-    w, h = (int(x) for x in a.size.lower().split("x"))
     if a.view == "sheet":
         img = sheet(m, size=(w // 2, h // 2))
     else:
-        azim, elev = (a.azim, a.elev) if a.azim is not None and a.elev is not None else VIEWS[a.view]
+        azim, elev = VIEWS[a.view]
+        azim = azim if a.azim is None else a.azim
+        elev = elev if a.elev is None else a.elev
         eye, target = frame_on(m, azim, elev)
         img = render(m, eye, target, size=(w, h), bg=SHEET_BG)
     save_png(img, a.out)

@@ -43,7 +43,7 @@ def look_at(eye, target, up=(0.0, 0.0, 1.0)):
     u = np.asarray(up, float)
     s = np.cross(f, u)
     if np.linalg.norm(s) < 1e-9:  # looking straight along `up`
-        s = np.cross(f, [0.0, 1.0, 0.0])
+        s = np.cross(f, [0.0, 1.0, 0.0] if abs(f[1]) < 0.9 else [0.0, 0.0, 1.0])
     s /= np.linalg.norm(s)
     u = np.cross(s, f)
     M = np.eye(4)
@@ -58,16 +58,27 @@ def display_mesh(mesh, crease_deg=None):
     A GLB exported by trimesh carries positions and colours but no normals, and a web viewer such as
     three.js then renders it unlit when smooth shading is on. These are the same crease-aware
     normals this renderer uses, so the viewer and the pictures agree. Vertices are split per corner
-    and then merged back where both position and normal agree, so only real edges duplicate.
+    and then merged back where position, normal and colour agree, so only real edges duplicate.
     """
     deg = CREASE_DEG if crease_deg is None else float(crease_deg)
     F = np.asarray(mesh.faces)
     cn = corner_normals(mesh, deg).reshape(-1, 3)
     V = np.asarray(mesh.vertices, float)[F].reshape(-1, 3)
-    key = np.hstack([np.round(V, 5), np.round(cn, 4)])
+    key = [np.round(V, 5), np.round(cn, 4)]
+    kind = getattr(mesh.visual, "kind", None)
+    colour = None
+    if kind == "face":
+        colour = np.repeat(np.asarray(mesh.visual.face_colors), 3, axis=0)
+    elif kind == "vertex":
+        colour = np.asarray(mesh.visual.vertex_colors)[F].reshape(-1, 4)
+    if colour is not None:
+        key.append(colour)
+    key = np.hstack(key)
     _, first, inverse = np.unique(key, axis=0, return_index=True, return_inverse=True)
     out = trimesh.Trimesh(V[first], inverse.reshape(-1, 3), process=False)
     out.vertex_normals = cn[first]
+    if colour is not None:
+        out.visual.vertex_colors = colour[first]
     return out
 
 
@@ -144,6 +155,28 @@ def corner_normals(mesh, crease_deg=CREASE_DEG, naive=False):
     return cn
 
 
+def _clip_near(tri, col, shade, near):
+    """The camera-space triangles in front of the plane `near` ahead of the camera, cut where they cross it."""
+    ahead = -tri[:, :, 2] >= near
+    k = ahead.sum(axis=1)
+    if (k == 3).all():
+        return tri, col, shade
+    T, C, S = [tri[k == 3]], [col[k == 3]], [shade[k == 3]]
+    for i in np.flatnonzero((k == 1) | (k == 2)):
+        pts, sh = [], []
+        for a in range(3):
+            b = (a + 1) % 3
+            if ahead[i, a]:
+                pts.append(tri[i, a]); sh.append(shade[i, a])
+            if ahead[i, a] != ahead[i, b]:
+                za, zb = -tri[i, a, 2], -tri[i, b, 2]
+                w = (near - za) / (zb - za)
+                pts.append(tri[i, a] + w * (tri[i, b] - tri[i, a])); sh.append(shade[i, a] + w * (shade[i, b] - shade[i, a]))
+        for j in range(1, len(pts) - 1):
+            T.append(np.array([[pts[0], pts[j], pts[j + 1]]])); S.append(np.array([[sh[0], sh[j], sh[j + 1]]])); C.append(col[i:i + 1])
+    return np.vstack(T), np.vstack(C), np.vstack(S)
+
+
 def render(mesh, eye, target, size=(1400, 1000), fov=26.0, up=(0, 0, 1),
            light=(0.4, -0.7, 0.75), base=(0.94, 0.94, 0.91), bg=(1.0, 1.0, 1.0),
            face_colors=None, ao=0.35, headlight=None, naive_normals=False, backend=None):
@@ -163,7 +196,7 @@ def render(mesh, eye, target, size=(1400, 1000), fov=26.0, up=(0, 0, 1),
     corners the same way, on the CPU, and differ only in who fills the triangles, so they give the
     same picture: the GPU picture differs from the CPU one by at most one level in a few pixels
     (float32 against float64) and in single pixels along edges that pass exactly through a pixel
-    centre. "cpu" gives exactly the pixels of earlier releases. "gpu" raises when no context opens.
+    centre. "gpu" raises when no context opens.
 
     Timing on an M1 Max, a mesh of 499,680 faces at 900 by 1000 pixels, with the corner normals
     already cached on the mesh (they take 0.5 s once): 17.7 s on the CPU, 0.19 s on the GPU, and
@@ -177,11 +210,6 @@ def render(mesh, eye, target, size=(1400, 1000), fov=26.0, up=(0, 0, 1),
     cam = (M @ np.c_[V, np.ones(len(V))].T).T[:, :3]
 
     f = 1.0 / np.tan(np.radians(fov) / 2.0)
-    z = -cam[:, 2]
-    z = np.where(z < 1e-6, 1e-6, z)
-    sx = (cam[:, 0] * f / z) * (H / 2) + W / 2
-    sy = (-cam[:, 1] * f / z) * (H / 2) + H / 2
-    P = np.column_stack([sx, sy, z])
 
     n = np.asarray(mesh.face_normals, float)
     cn = corner_normals(mesh, CREASE_DEG, naive=naive_normals)
@@ -201,7 +229,9 @@ def render(mesh, eye, target, size=(1400, 1000), fov=26.0, up=(0, 0, 1),
         col = np.asarray(face_colors, float)
     col = np.clip(col, 0, 1)                    # colour is flat per face, only the light varies
 
-    tri = P[F]
+    ctri, col, shade = _clip_near(cam[F], col, shade, 1e-3 * max(vn, 1e-9))
+    z = -ctri[:, :, 2]
+    tri = np.stack([(ctri[:, :, 0] * f / z) * (H / 2) + W / 2, (-ctri[:, :, 1] * f / z) * (H / 2) + H / 2, z], axis=2)
     a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
     area2 = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1])
     keep = np.abs(area2) > 1e-9                 # skip faces seen exactly edge-on
@@ -240,7 +270,9 @@ def render(mesh, eye, target, size=(1400, 1000), fov=26.0, up=(0, 0, 1),
         inside = (w0 >= -1e-9) & (w1 >= -1e-9) & (w0 + w1 <= 1 + 1e-9)
         if not inside.any():
             continue
-        zz = t[0, 2] + w1 * (t[1, 2] - t[0, 2]) + w0 * (t[2, 2] - t[0, 2])
+        # under perspective 1/depth is what varies evenly across the screen, not depth
+        q = 1.0 / t[:, 2]
+        zz = 1.0 / np.maximum(q[0] + w1 * (q[1] - q[0]) + w0 * (q[2] - q[0]), 1e-30)
         sub = depth[y0:y1, x0:x1]
         hit = inside & (zz < sub)
         if not hit.any():
@@ -259,7 +291,7 @@ def render(mesh, eye, target, size=(1400, 1000), fov=26.0, up=(0, 0, 1),
 # only filling moves to the GPU: the same projected corners (x and y in pixels, depth along the view),
 # the same per-corner light and the same per-face colour are uploaded with each corner its own vertex,
 # and OpenGL fills them with a depth test. The positions are already in pixels, so nothing is
-# perspective-divided on the GPU and the light and depth are interpolated across each triangle in
+# perspective-divided on the GPU, and the light and 1/depth are interpolated across each triangle in
 # screen space, as the CPU path does. There is no antialiasing on either path. Faces are drawn in the
 # same far-to-near order.
 # The colour is written as float32 and turned into 8 bits on the CPU, with the same rounding.
@@ -367,7 +399,7 @@ def _fill_gpu(tri, col, shade, back, W, H, bg):
         out = np.empty((H, W, 3), np.float64)
         out[:] = np.asarray(bg, float)
         if len(tri):
-            z = tri[:, :, 2]
+            z = -1.0 / tri[:, :, 2]             # what varies evenly across the screen, nearer is less
             z0, z1 = float(z.min()), float(z.max())
             span = max(z1 - z0, 1e-12)
             v = np.empty((len(tri), 3, 7), np.float32)
@@ -408,10 +440,11 @@ def _fill_gpu(tri, col, shade, back, W, H, bg):
     return (np.clip(out, 0, 1) * 255).astype(np.uint8)
 
 
-def frame_on(mesh, azim, elev, pad=1.22):
+def frame_on(mesh, azim, elev, pad=1.33):
     """(eye, target) that puts the whole mesh in frame from a direction in degrees.
 
-    `azim` turns around +Z starting from +X, and `elev` is the angle above the XY plane.
+    `azim` turns around +Z starting from +X, and `elev` is the angle above the XY plane. With the
+    default `pad`, the ball round the mesh fits the height of a picture at `render`'s default `fov`.
     """
     c = mesh.bounds.mean(axis=0)
     r = float(np.linalg.norm(mesh.bounds[1] - mesh.bounds[0])) / 2.0
@@ -574,7 +607,7 @@ def sections(mesh, axes=None, bar_mm=0.8, one_line_mm=0.45, n=6000, size=(420, 4
     if axes is None:
         axes = np.linalg.svd(P - c, full_matrices=False)[2]
     axes = [np.asarray(a, float) / max(float(np.linalg.norm(a)), 1e-12) for a in axes]
-    r = float(np.linalg.norm(mesh.extents)) * 1.15
+    r = float(np.linalg.norm(np.asarray(mesh.vertices, float) - c, axis=1).max()) / np.sin(np.radians(34 / 2)) * 1.03
     tiles = []
     for a in axes:
         half = trimesh.intersections.slice_mesh_plane(mesh, a, c, cap=False)
@@ -583,6 +616,9 @@ def sections(mesh, axes=None, bar_mm=0.8, one_line_mm=0.45, n=6000, size=(420, 4
         fc = cols[cKDTree(mesh.triangles_center).query(half.triangles_center)[1]]
         face_v, face_f = cut_face(mesh, a, c)
         if len(face_f):
+            t3 = face_v[face_f]
+            away = np.cross(t3[:, 1] - t3[:, 0], t3[:, 2] - t3[:, 0]) @ a > 0
+            face_f[away] = face_f[away][:, ::-1]          # facing the camera, which is on the -a side
             n0 = len(half.vertices)
             half = trimesh.Trimesh(np.vstack([half.vertices, face_v]), np.vstack([half.faces, face_f + n0]),
                                    process=False)

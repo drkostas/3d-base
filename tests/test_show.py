@@ -162,3 +162,92 @@ def test_the_cut_face_of_a_tube_is_a_ring():
     v, f = cut_face(tube, [0, 0, 1.0], [0, 0, 5.0])
     area = trimesh.Trimesh(v, f, process=False).area
     assert abs(area - np.pi * (100 - 81)) < 1.0            # the ring, with its hole kept
+
+
+BACKENDS = ["cpu", pytest.param("gpu", marks=pytest.mark.skipif(not R.gpu_available(), reason="no OpenGL context"))]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_part_under_a_large_flat_plate_does_not_show_through(backend):
+    plate = trimesh.creation.box(extents=(100, 100, 2))
+    under = trimesh.creation.box(extents=(60, 60, 4)).subdivide().subdivide()
+    under.apply_translation((0, 0, -4))                 # 1 mm of air between them
+    both = trimesh.util.concatenate([plate, under])
+    fc = np.vstack([np.tile([0.8, 0.8, 0.75], (len(plate.faces), 1)), np.tile([0.9, 0.1, 0.1], (len(under.faces), 1))])
+    for azim, elev, seen in ((-90, 40, False), (-90, -40, True)):
+        img = R.render(both, *R.frame_on(both, azim, elev), size=(280, 200), face_colors=fc, backend=backend).astype(int)
+        assert ((img[..., 0] - img[..., 1]) > 60).any() == seen
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_camera_inside_a_part_sees_the_wall_a_ray_meets(backend):
+    room = trimesh.creation.box(extents=(100, 60, 60))
+    side = np.unique(room.face_normals.round(), axis=0, return_inverse=True)[1].ravel()
+    fc = np.array([(.9, .1, .1), (.1, .2, .9), (.1, .7, .1), (.9, .8, .1), (.1, .8, .8), (.8, .1, .8)])[side]
+    W, H, f = 84, 60, 1 / np.tan(np.radians(13))
+    gx, gy = np.meshgrid(np.arange(W) + 0.5, np.arange(H) + 0.5)
+    for eye, target in (((-40, 0, 0), (0, 0, 0)), ((-40, 10, 5), (20, -20, -10)), ((-120, 3, 2), (0, 3, 2))):
+        ray = np.stack([(gx - W / 2) / (H / 2) / f, (H / 2 - gy) / (H / 2) / f, -np.ones_like(gx)], -1).reshape(-1, 3)
+        ray = ray @ R.look_at(eye, target)[:3, :3]
+        hit = room.ray.intersects_first(np.tile(np.array(eye, float), (len(ray), 1)), ray)
+        want = np.where(hit[:, None] >= 0, fc[hit], 0.0)
+        got = R.render(room, eye, target, size=(W, H), face_colors=fc, bg=(0, 0, 0), backend=backend).reshape(-1, 3) / 255
+        hue = lambda c: c / np.maximum(np.linalg.norm(c, axis=1), 1e-9)[:, None]  # noqa: E731
+        assert (np.linalg.norm(hue(got) - hue(want), axis=1) > 0.15).mean() < 0.02
+
+
+def _runs_off(img, bg):
+    far = np.abs(img.astype(float) - np.array(bg) * 255).max(axis=2) > 14
+    return bool(far[0].any() or far[-1].any() or far[:, 0].any() or far[:, -1].any())
+
+
+def test_the_whole_part_is_in_the_picture():
+    rod = trimesh.creation.cylinder(radius=2, height=100, sections=24)
+    for m in (rod, trimesh.creation.box(extents=(50, 50, 50))):
+        for view in ("front", "right", "front-right"):
+            assert not _runs_off(R.render(m, *R.frame_on(m, *R.VIEWS[view]), size=(280, 200), bg=R.SHEET_BG), R.SHEET_BG)
+
+
+def test_each_cut_is_whole_and_its_face_is_lit():
+    bar = trimesh.creation.box(extents=(60, 12, 12))
+    bg = (0.09, 0.10, 0.11)
+    img = R.sections(bar, axes=np.eye(3), size=(150, 150), bg=bg)
+    for i in range(3):
+        cut = img[8:158, 8 + i * 158:158 + i * 158]
+        assert not _runs_off(cut, bg)
+        middle = cut[75, 75].astype(float) / 255
+        assert middle.max() > 0.4 and middle[2] > middle[0] * 2      # the cut's blue, and not a dark one
+
+
+def test_looking_along_an_up_of_y_draws_the_part():
+    img = R.render(trimesh.creation.box(), (0, 6, 0), (0, 0, 0), size=(40, 40), up=(0, 1, 0))
+    assert (img != 255).any()
+
+
+def test_display_mesh_keeps_the_colours():
+    red = trimesh.creation.box()
+    red.visual.face_colors = [255, 0, 0, 255]
+    assert (R.display_mesh(red).visual.vertex_colors[:, :3] == (255, 0, 0)).all()
+    m = trimesh.creation.icosphere(subdivisions=1)
+    m.visual.face_colors = np.where(np.arange(len(m.faces))[:, None] % 2, [255, 0, 0, 255], [0, 0, 255, 255])
+    out = R.display_mesh(m)
+    assert (out.visual.vertex_colors[out.faces] == m.visual.face_colors[:, None]).all()
+
+
+def test_the_command_line_takes_one_angle_and_says_what_is_wrong(tmp_path, capsys, monkeypatch):
+    from base3d import cli
+    f = tmp_path / "box.stl"
+    trimesh.creation.box().export(f)
+    asked = []
+    monkeypatch.setattr(cli, "frame_on", lambda m, azim, elev: asked.append((azim, elev)) or R.frame_on(m, azim, elev))
+    out = str(tmp_path / "o.png")
+    assert cli.main(["render", str(f), "-o", out, "--size", "40x30", "--azim", "90"]) == 0
+    assert cli.main(["render", str(f), "-o", out, "--size", "40x30", "--elev", "-60"]) == 0
+    assert asked == [(90, 25), (-45, -60)]
+    for bad in (["--view", "sideways"], ["--size", "big"]):
+        with pytest.raises(SystemExit) as e:
+            cli.main(["render", str(f), "-o", out, *bad])
+        assert e.value.code == 2
+    with pytest.raises(SystemExit) as e:
+        cli.main(["check", str(tmp_path / "none.stl")])
+    assert e.value.code == 2 and "no file at" in capsys.readouterr().err
