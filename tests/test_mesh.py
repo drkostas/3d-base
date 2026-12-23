@@ -367,3 +367,110 @@ def test_inside_stays_small_for_many_points_against_many_faces():
     assert (got[::50] == hull.contains(probe)).all()
     if before is not None:
         assert after - before < 300e6
+
+
+def _cradle(k, w=100.0, h=20.0, sag=2.0):
+    """A block whose top is hollowed by a shallow arc drawn with `k` segments, and which points are in it."""
+    from shapely.geometry import Polygon
+    R = (w * w / 4 + sag * sag) / (2 * sag)
+    x = np.linspace(w / 2, -w / 2, k + 1)
+    top = lambda x: h - (np.sqrt(R * R - x * x) - (R - sag))  # noqa: E731
+    m = trimesh.creation.extrude_polygon(Polygon([(-w / 2, 0), (w / 2, 0), *zip(x, top(x))]), height=10.0)
+    return m, lambda p: p[:, 1] < top(p[:, 0])
+
+
+def test_inside_is_right_on_a_hollow_drawn_with_many_faces():
+    m, truth = _cradle(200)
+    assert m.is_convex                                # trimesh compares neighbouring faces only
+    p = np.random.default_rng(0).uniform((-49, 0.5, 0.5), (49, 19.5, 9.5), (3000, 3))
+    near = np.abs(p[:, 1] - 19) < 1.5                 # the points round the hollow are the ones it decides
+    assert truth(p)[near].any() and not truth(p)[near].all()
+    assert M.inside_path(m) == "rays"
+    assert (M.inside(m, p) != truth(p)).sum() <= 2    # the arc is drawn with straight pieces
+
+
+def _split_edge(mesh):
+    """`mesh` with a vertex in the middle of one edge on one side only, closed by a face with no area."""
+    V, F = np.asarray(mesh.vertices), np.asarray(mesh.faces)
+    (a, c), f = mesh.face_adjacency_edges[0], mesh.face_adjacency[0][0]
+    face = list(F[f])
+    i = next(i for i in range(3) if {face[i], face[(i + 1) % 3]} == {a, c})
+    u, v, o = face[i], face[(i + 1) % 3], face[(i + 2) % 3]
+    mid = len(V)
+    return trimesh.Trimesh(np.vstack([V, (V[a] + V[c]) / 2]),
+                           np.vstack([np.delete(F, f, 0), [[u, mid, o], [mid, v, o], [u, v, mid]]]), process=False)
+
+
+def test_a_face_with_no_area_does_not_put_every_point_outside():
+    ball = _split_edge(trimesh.creation.icosphere(subdivisions=2, radius=10))
+    assert ball.is_watertight and M.inside_path(ball) == "planes"
+    assert M.inside(ball, [[0, 0, 0], [5, 5, 5], [20, 0, 0]]).tolist() == [True, True, False]
+
+
+def test_a_face_with_no_area_that_closes_the_part_is_kept(tmp_path):
+    f = tmp_path / "cube.stl"
+    _split_edge(trimesh.creation.box(extents=(10, 10, 10))).export(f)
+    got = M.report(f)
+    assert got["watertight"] and got["bodies"] == 1 and abs(got["volume"] - 1000) < 1e-3
+
+
+def test_a_file_with_a_normal_for_each_vertex_reads_as_one_part(tmp_path):
+    from base3d.show import display_mesh
+    f = tmp_path / "cube.glb"
+    display_mesh(trimesh.creation.box(extents=(10, 10, 10))).export(f)
+    got = M.report(f)
+    assert got["watertight"] and (got["bodies"], got["voids"]) == (1, 0) and abs(got["volume"] - 1000) < 1e-3
+
+
+def test_an_open_cup_has_no_sealed_void_wherever_it_lies(tmp_path):
+    for x in (-40, 0, 40):
+        cup = trimesh.creation.cylinder(radius=5, height=10, sections=32)
+        cup.update_faces(cup.face_normals[:, 2] < 0.9)
+        cup.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, (0, 1, 0)))
+        cup.apply_translation((x, 0, 0))
+        f = tmp_path / "cup.stl"
+        cup.export(f)
+        assert M.report(f)["voids"] == 0
+        assert not any("void" in t for t in M.sound(cup)["faults"])
+
+
+def test_a_part_written_inside_out_is_called_that(tmp_path, capsys):
+    cube = trimesh.creation.box(extents=(10, 10, 10))
+    cube.invert()
+    f = tmp_path / "cube.stl"
+    cube.export(f)
+    got = M.report(f)
+    assert got["inside_out"] and got["voids"] == 0
+    assert M.sound(cube)["faults"] == ["inside out"]
+    assert main(["check", str(f)]) == 1
+    capsys.readouterr()
+
+
+def test_a_piece_free_to_move_is_loose_though_its_middle_is_in_the_part():
+    rod = trimesh.creation.cylinder(radius=3, height=30, sections=48)
+    ring = trimesh.creation.torus(major_radius=6, minor_radius=1.5, major_sections=48, minor_sections=24)
+    got = M.as_written(trimesh.util.concatenate([rod, ring]))
+    assert not got["ok"] and abs(got["loose_mm3"] - ring.volume) < 0.1
+    box, room = trimesh.creation.box(extents=(20, 20, 20)), trimesh.creation.box(extents=(16, 16, 16))
+    room.invert()
+    ball = trimesh.creation.icosphere(3, radius=5)
+    got = M.as_written(trimesh.util.concatenate([box, room, ball]))
+    assert not got["ok"] and abs(got["loose_mm3"] - ball.volume) < 0.1
+
+
+def test_a_piece_that_passes_through_the_part_is_not_loose():
+    # none of the disc's own points or middles lie in the rod, and none of the rod's in the disc
+    rod = trimesh.creation.cylinder(radius=3, height=60, sections=24)
+    disc = trimesh.creation.cylinder(radius=15, height=1, sections=24)
+    tip = trimesh.creation.box(bounds=[[14, -1, -1], [22, 1, 1]])             # joined to the rod by the disc
+    got = M.as_written(trimesh.util.concatenate([rod, disc, tip]))
+    assert got["bodies"] == 3 and got["ok"] and got["loose_mm3"] == 0
+
+
+def test_remanifold_keeps_the_shape_of_a_mesh_just_over_its_face_limit():
+    ring = trimesh.creation.torus(major_radius=12, minor_radius=3, major_sections=112, minor_sections=112)
+    assert 25000 < len(ring.faces) < 25500
+    out = M.remanifold(ring, pitch=0.5, smooth=5)
+    v = np.asarray(out.vertices)
+    tube = np.hypot(np.hypot(v[:, 0], v[:, 1]) - 12, v[:, 2])
+    assert 2.6 < tube.min() and tube.max() < 3.8

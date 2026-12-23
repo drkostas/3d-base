@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.0
+
+Wrong answers and wrong pictures, each with a test that fails on 0.7.0.
+
+- **A hidden part no longer shows through a large flat face.** `render` interpolated depth evenly across the screen. Under perspective it is 1/depth that varies evenly, so a part lying close under a large plate was drawn on top of it. Both the CPU and the GPU path are fixed.
+- **A camera inside a part shows the wall in front of it.** Triangles that reach behind the camera are now cut at a plane just ahead of it.
+- `frame_on` keeps a whole part in a picture that is wider than tall. A long upright part lost both ends before. `pad` is now 1.33 by default, so parts are drawn a little smaller. `sections` also fits each half, and its cut faces are always lit.
+- `mesh.inside` is right on a part with a shallow hollow drawn with many faces, and on a part with a zero-area face. trimesh called the first one convex, and the second put every point outside.
+- `mesh.load_clean` keeps a zero-area face that closes the mesh, and joins the vertices of a file that stores a normal for each of them (a GLB with sharp edges). Both kinds of good file read as open.
+- `mesh.voids`, `mesh.report` and `mesh.sound` name a sealed void only for a closed piece inside another piece. An open part could be given one, depending on where it lay. A part written inside out is now called that, with `inside_out` in the report, and `3d-base check` exits 1 on it.
+- `mesh.as_written` calls a piece loose when it is free to move, such as a ring round a rod or a ball in a sealed box. It looked only at whether the middle of the piece was in the part. A piece that passes through the part, or is joined to it by another piece, is not loose.
+- `mesh.remanifold` keeps the shape of a mesh just over its face limit. It passed the share of faces to keep where the simplifier takes the share to remove, so a mesh of 25,088 faces was reduced to almost nothing.
+- `thickness.thin_spots` and `print_thin_spots` report a thin wall on a large part as one place. Its samples lay further apart than `group_mm`, so it came out as many places too small to count, and `mesh.sound` missed it. `size_mm` is now the true largest distance, whatever the heading of the part.
+- A wall drawn at exactly the smallest printable size is no longer reported as under it.
+- `display_mesh` keeps face and vertex colours. `look_at` works along an `up` of +Y.
+- The command line takes `--azim` or `--elev` alone, and says what is wrong with an unknown view, a bad `--size` or a missing file.
+
 ## 0.7.0
 
 - `mesh.inside(mesh, points)` says which points lie inside a closed mesh, with the same answer as `Trimesh.contains` and bounded memory. Without the optional embree engine, `contains` holds every ray against every candidate triangle at once, so its memory grows with the points times the faces, and 67,884 points against a 6,366-face convex hull took more than 12 GB in one call. `inside` tests a convex mesh against its face planes (a point is inside when it is on the inner side of every plane), and calls `contains` on a batch of points at a time for any other mesh. Both paths are exact and test every point. `mesh.inside_path(mesh)` says which path a mesh takes, and `batch` sets how many point-by-face entries one batch holds (2,000,000 by default, 16 MB). The same 67,884 points against a hull of 6,400 faces now take under 300 MB.

@@ -76,7 +76,8 @@ def thin_spots(mesh: trimesh.Trimesh, bar_mm: float, n: int = 4000, seed: int = 
                group_mm: float = 1.5) -> list[dict]:
     """The places thinner than `bar_mm`, thinnest first.
 
-    Thin points closer than `group_mm` to each other are one place. Each place is a dict with its
+    Thin points closer than `group_mm` to each other are one place, or closer than the samples of one
+    wall lie apart when that is more, so a wall on a large part is one place too. Each place is a dict with its
     thinnest reading (`mm`), where that reading is (`at`), its median reading (`typical_mm`), how many
     sample points fall in it (`points`) and its extent (`size_mm`, the largest distance between two
     of its points).
@@ -87,7 +88,28 @@ def thin_spots(mesh: trimesh.Trimesh, bar_mm: float, n: int = 4000, seed: int = 
     throughout, and its `typical_mm` says how thin.
     """
     pts, _normals, mm = wall_thickness(mesh, n=n, seed=seed)
-    return _group(pts, mm, np.nonzero(mm < bar_mm)[0], group_mm)
+    return _group(pts, mm, np.nonzero(mm < bar_mm - READ_MM)[0], max(group_mm, _spacing(mesh, n)))
+
+
+#: a reading is good to about this, so a wall drawn at the bar is not under it
+READ_MM = 1e-4
+
+
+def _spacing(mesh, n):
+    """How far apart two samples of one wall can lie, for `n` over the whole surface. A circle of this
+    radius holds eight samples on average, so the samples of a wall join into one place."""
+    return 1.6 * float(np.sqrt(mesh.area / max(n, 1)))
+
+
+def _widest(p):
+    """The largest distance between two of the points `p`, among those furthest out in 200 directions."""
+    if len(p) > 400:
+        t = np.arange(200) + 0.5
+        z, a = 1 - t / 200, np.pi * (1 + 5 ** 0.5) * t
+        r = np.sqrt(1 - z * z)
+        along = p @ np.vstack([r * np.cos(a), r * np.sin(a), z])
+        p = p[np.unique(np.r_[along.argmin(axis=0), along.argmax(axis=0)])]
+    return float(np.linalg.norm(p[:, None] - p[None], axis=2).max())
 
 
 def _group(pts, mm, thin, group_mm, extra=None):
@@ -104,7 +126,7 @@ def _group(pts, mm, thin, group_mm, extra=None):
     for g in np.unique(label):
         idx = thin[label == g]
         k = idx[np.argmin(mm[idx])]
-        span = float(np.ptp(pts[idx], axis=0).max()) if len(idx) > 1 else 0.0
+        span = _widest(pts[idx])
         spot = {"mm": float(mm[k]), "at": [float(x) for x in pts[k]],
                 "typical_mm": float(np.median(mm[idx])), "points": int(len(idx)), "size_mm": span}
         if extra is not None:
@@ -172,8 +194,8 @@ def print_thin_spots(mesh: trimesh.Trimesh, line_mm: float = LINE_MM, layer_mm: 
     with np.errstate(divide="ignore", invalid="ignore"):
         across = np.where(side > 1e-6, mm / side, np.inf)        # inside one layer
         through = np.where(vert > 1e-6, mm / vert, np.inf)       # through the layers
-    short_lines = across < line_mm
-    short_layers = through < layer_mm
+    short_lines = across < line_mm - READ_MM
+    short_layers = through < layer_mm - READ_MM
     short = short_lines | short_layers
     if backed_mm is not None and short.any():
         short &= ~_backed(mesh, pts, normals, mm, short, backed_mm)
@@ -189,7 +211,7 @@ def print_thin_spots(mesh: trimesh.Trimesh, line_mm: float = LINE_MM, layer_mm: 
                 "typical_width_mm": float(np.median(have[np.isfinite(have)])) if np.isfinite(have).any()
                 else float("inf")}
 
-    return _group(pts, mm, thin, group_mm, extra)
+    return _group(pts, mm, thin, max(group_mm, _spacing(mesh, n)), extra)
 
 
 def face_thickness(mesh: trimesh.Trimesh, points, mm) -> np.ndarray:

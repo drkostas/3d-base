@@ -23,7 +23,7 @@ pip install 3d-base          # imported as base3d
 3d-base render part.stl --view below -o below.png    # any key of base3d.show.VIEWS
 3d-base render part.stl --azim 30 --elev 20 -o x.png
 3d-base render part.stl --view sheet -o sheet.png    # six views in a grid
-3d-base check part.stl       # faces, bodies, voids, watertight, volume, extents; exit 1 on a void
+3d-base check part.stl       # faces, bodies, voids, watertight, inside_out, volume, extents; exit 1 on a void or an inside-out part
 ```
 
 ```python
@@ -45,8 +45,7 @@ With `pip install '3d-base[gpu]'` (moderngl), `render`, `sheet` and `sections` f
 the GPU when an OpenGL context opens, and on the CPU otherwise. The picture is the same: the
 projection, light and colours are still worked out on the CPU, and the GPU only fills the
 triangles. `BASE3D_RENDER=cpu|gpu|auto` (or `render(..., backend=...)`) forces one path, and
-`base3d.show.gpu_available()` says whether the GPU can be used. Use `cpu` when a picture has to
-match one saved by an earlier release pixel for pixel. A GPU picture can differ from the CPU one by
+`base3d.show.gpu_available()` says whether the GPU can be used. A GPU picture can differ from the CPU one by
 one level of 255 in a few pixels, and by a whole pixel where an outline passes exactly through a
 pixel centre. A large mesh is where the GPU pays: 499,680 faces at 900 by 1000 took 17.7 s on the CPU and
 0.19 s on the GPU of an M1 Max.
@@ -93,7 +92,7 @@ def lit(img, bg=SHEET_BG):
 ## Framing and picture size
 
 `frame_on` places the eye at `3.4 * pad * r` from the centre of the bounding box, where `r` is half
-the bounding box diagonal and `pad` defaults to 1.22. With the default `fov` of 26 degrees
+the bounding box diagonal and `pad` defaults to 1.33. With the default `fov` of 26 degrees
 (vertical) that fits the whole mesh in a picture wider than it is tall, and not in a tall one. A
 long part rendered at 560 by 760 runs off the left and right edges even at the default pad, and
 lowering `pad` to make the part bigger makes it worse (ten of twelve tiles were cut that way). Read
@@ -300,10 +299,10 @@ mesh, bodies = load_clean("part.stl")
 print(sound(mesh)["faults"])        # every reason it is not sound to print, or []
 print(report("part.stl"))           # faces, bodies, voids, watertight, volume, extents
 assert len(bodies) == 1, [round(float(b.volume), 3) for b in bodies]
-assert not voids(bodies)            # negative volume means a sealed cavity
+assert not voids(bodies)            # a closed piece of negative volume inside another is a sealed cavity
 ```
 
-- A body with negative volume is a sealed cavity. The first one found was a 332-face inward shell of
+- A closed body with negative volume inside another body is a sealed cavity. The first one found was a 332-face inward shell of
   minus 0.12 cubic centimetres, a socket buried 3 mm under the surface that no post could enter.
   Start every bore slightly proud of the surface.
 - `is_watertight` alone is close to worthless. Two detached pieces are each watertight, a slot that
