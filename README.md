@@ -83,6 +83,11 @@ On the CPU it is plain numpy with a loop over triangles. A part with 225,721 fac
 
 With `pip install '3d-base[gpu]'` the triangles are filled on the GPU through moderngl whenever an OpenGL context opens, with the same picture. A mesh of 499,680 faces at 900 by 1000 takes 0.19 seconds there against 17.7 seconds on the CPU. Without a context (a CI runner, for one) it draws on the CPU as before. `BASE3D_RENDER=cpu` or `gpu` forces one path.
 
+## Related projects
+
+- [3d-card](https://github.com/drkostas/3d-card) turns 3D-printable parts into one printable card, like the sprue of a model kit.
+- [3d-review](https://github.com/drkostas/3d-review) is a web page and a set of checks for reviewing a 3D design together with an AI assistant.
+
 ## Development
 
 ```bash
